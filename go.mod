@@ -1,4 +1,4 @@
-module github.com/domsolutions/xk6-fasthttp
+module github.com/raddessi/xk6-fasthttp
 
 go 1.24.0
 

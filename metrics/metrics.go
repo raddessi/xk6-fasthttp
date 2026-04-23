@@ -6,8 +6,8 @@ import (
 	"strconv"
 	"sync"
 
-	"github.com/domsolutions/xk6-fasthttp/errors"
-	"github.com/domsolutions/xk6-fasthttp/tracer"
+	"github.com/raddessi/xk6-fasthttp/errors"
+	"github.com/raddessi/xk6-fasthttp/tracer"
 	http "github.com/valyala/fasthttp"
 	"go.k6.io/k6/lib"
 	"go.k6.io/k6/lib/netext"

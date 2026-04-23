@@ -12,9 +12,9 @@ import (
 	"sync"
 	"time"
 
-	e "github.com/domsolutions/xk6-fasthttp/errors"
-	"github.com/domsolutions/xk6-fasthttp/metrics"
-	"github.com/domsolutions/xk6-fasthttp/tracer"
+	e "github.com/raddessi/xk6-fasthttp/errors"
+	"github.com/raddessi/xk6-fasthttp/metrics"
+	"github.com/raddessi/xk6-fasthttp/tracer"
 	"github.com/grafana/sobek"
 	http "github.com/valyala/fasthttp"
 	proxy "github.com/valyala/fasthttp/fasthttpproxy"
