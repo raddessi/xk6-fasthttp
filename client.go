@@ -1,11 +1,14 @@
 package fasthttp
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -49,7 +52,11 @@ type Client struct {
 	vu               modules.VU
 	metrics          *metrics.MetricDispatcher
 	metricsSetupOnce *sync.Once
+	dialSetupOnce    *sync.Once
+	config           ClientConfig
+	lastIteration    int64
 }
+
 
 func (mi *ModuleInstance) Client(call sobek.ConstructorCall, rt *sobek.Runtime) *sobek.Object {
 	if mi.vu.State() != nil {
@@ -62,15 +69,24 @@ func (mi *ModuleInstance) Client(call sobek.ConstructorCall, rt *sobek.Runtime) 
 		common.Throw(rt, fmt.Errorf("client constructor expects first argument to be ClientConfig got error %v", err))
 	}
 
-	var fhc *http.Client
-	if fhc, err = parseClientConfig(config); err != nil {
+	fhc, err := parseClientConfig(config)
+	if err != nil {
 		common.Throw(rt, err)
 	}
 
-	c := &Client{fhc: fhc, vu: mi.vu, metricsSetupOnce: &sync.Once{}}
+	c := &Client{
+		fhc:              fhc,
+		vu:               mi.vu,
+		metricsSetupOnce: &sync.Once{},
+		dialSetupOnce:    &sync.Once{},
+		config:           config,
+	}
 	return rt.ToValue(c).ToObject(rt)
 }
 
+// parseClientConfig builds the fasthttp.Client with everything except the
+// Dial function, which is wired up lazily on first request once vu.State()
+// is available (so we can read VUIDGlobal and Options.LocalIPs).
 func parseClientConfig(config ClientConfig) (*http.Client, error) {
 	if config.TLSConfig.PrivateKey != "" && config.TLSConfig.Certificate == "" {
 		return nil, errors.New("blank certificate")
@@ -105,19 +121,106 @@ func parseClientConfig(config ClientConfig) (*http.Client, error) {
 		MaxConnsPerHost:               maxConnsPerHost,
 		DisableHeaderNamesNormalizing: true,
 		TLSConfig:                     tlsConfig,
-		Dial: func(addr string) (net.Conn, error) {
-			timeout := defaultDialTimeout
-			if config.DialTimeout > 0 {
-				timeout = time.Duration(config.DialTimeout) * time.Second
-			}
-			if config.Proxy != "" {
-				return proxy.FasthttpHTTPDialerTimeout(config.Proxy, timeout)(addr)
-			}
-			return http.DialTimeout(addr, timeout)
-		},
 	}
 
 	return fhc, nil
+}
+
+// setupDial resolves the per-VU local source IP (if --local-ips / K6_LOCAL_IPS
+// was set) and installs the appropriate Dial function on the fasthttp.Client.
+// Must be called with state available (i.e. not from Init context).
+func (c *Client) setupDial() {
+	c.dialSetupOnce.Do(func() {
+		state := c.vu.State()
+
+		timeout := defaultDialTimeout
+		if c.config.DialTimeout > 0 {
+			timeout = time.Duration(c.config.DialTimeout) * time.Second
+		}
+
+		var localAddr *net.TCPAddr
+		if state != nil && state.Options.LocalIPs.Valid {
+			// Mirror k6 core: VUIDGlobal is 1-indexed, pool is 0-indexed,
+			// Pool.GetIP handles modulo wrap.
+			idx := state.VUIDGlobal - 1
+			ip := state.Options.LocalIPs.Pool.GetIP(idx)
+			if ip != nil {
+				localAddr = &net.TCPAddr{IP: ip}
+			}
+		}
+
+		// If no LocalAddr is needed, preserve original behavior exactly
+		// (use stdlib fasthttp.DialTimeout / fasthttpproxy helpers).
+		if localAddr == nil {
+			c.fhc.Dial = func(addr string) (net.Conn, error) {
+				if c.config.Proxy != "" {
+					return proxy.FasthttpHTTPDialerTimeout(c.config.Proxy, timeout)(addr)
+				}
+				return http.DialTimeout(addr, timeout)
+			}
+			return
+		}
+
+		// LocalAddr is set: use a TCPDialer bound to that source IP.
+		tcpDialer := &http.TCPDialer{
+			Concurrency: 1000,
+			LocalAddr:   localAddr,
+		}
+
+		if c.config.Proxy != "" {
+			c.fhc.Dial = httpProxyDialer(c.config.Proxy, timeout, tcpDialer)
+			return
+		}
+
+		c.fhc.Dial = func(addr string) (net.Conn, error) {
+			return tcpDialer.DialTimeout(addr, timeout)
+		}
+	})
+}
+
+// httpProxyDialer is a minimal re-implementation of
+// fasthttpproxy.FasthttpHTTPDialerTimeout that routes the TCP connection to
+// the proxy through the supplied TCPDialer so LocalAddr is honored.
+func httpProxyDialer(proxyAddr string, timeout time.Duration, dialer *http.TCPDialer) http.DialFunc {
+	var authHeader string
+	if strings.Contains(proxyAddr, "@") {
+		parts := strings.SplitN(proxyAddr, "@", 2)
+		authHeader = "Proxy-Authorization: Basic " +
+			base64.StdEncoding.EncodeToString([]byte(parts[0])) + "\r\n"
+		proxyAddr = parts[1]
+	}
+
+	return func(addr string) (net.Conn, error) {
+		conn, err := dialer.DialTimeout(proxyAddr, timeout)
+		if err != nil {
+			return nil, err
+		}
+
+		req := "CONNECT " + addr + " HTTP/1.1\r\n" +
+			"Host: " + addr + "\r\n" +
+			authHeader +
+			"\r\n"
+
+		if _, err := conn.Write([]byte(req)); err != nil {
+			conn.Close()
+			return nil, err
+		}
+
+		res := http.AcquireResponse()
+		defer http.ReleaseResponse(res)
+		res.SkipBody = true
+
+		if err := res.Read(bufio.NewReader(conn)); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("reading proxy CONNECT response: %w", err)
+		}
+		if res.Header.StatusCode() != 200 {
+			conn.Close()
+			return nil, fmt.Errorf("proxy CONNECT to %s failed: status %d",
+				addr, res.Header.StatusCode())
+		}
+		return conn, nil
+	}
 }
 
 func (c *Client) verifyReq(r *sobek.Object) {
@@ -162,22 +265,18 @@ func setBody(method string, body interface{}) bool {
 
 func (c *Client) setupCachedReq(reqw *RequestWrapper, method string) error {
 	if setBody(method, reqw.Body) {
-
 		switch reqw.Body.(type) {
 		case *FileStream:
 			f := reqw.Body.(*FileStream)
-			// reset to beginning of file
 			if _, err := f.Seek(0, 0); err != nil {
 				c.vu.State().Logger.WithError(err).Error("Failed to reset stream to beginning")
 				return err
 			}
 			reqw.req.SetBodyStream(f, -1)
 		}
-
 		return nil
 	}
 
-	// reset body as req may be a GET request which should have no body but cached req may have a body
 	reqw.req.SetBody(nil)
 	reqw.req.SetBodyStream(nil, 0)
 	reqw.req.Header.SetMethod(method)
@@ -200,7 +299,6 @@ func (c *Client) setupNewReq(reqw *RequestWrapper, method string) error {
 			reqw.req.SetBody(reqw.Body.(sobek.ArrayBuffer).Bytes())
 		case *FileStream:
 			f := reqw.Body.(*FileStream)
-			// reset to beginning of file for fresh request
 			if _, err := f.Seek(0, 0); err != nil {
 				c.vu.State().Logger.WithError(err).Error("Failed to reset stream to beginning")
 				return err
@@ -222,7 +320,25 @@ func (c *Client) setupNewReq(reqw *RequestWrapper, method string) error {
 	return nil
 }
 
+func (c *Client) applyConnectionReuseOptions() {
+	state := c.vu.State()
+	if state == nil {
+		return
+	}
+
+	if state.Options.NoVUConnectionReuse.Bool {
+		iter := state.Iteration
+		if iter != c.lastIteration {
+			c.fhc.CloseIdleConnections()
+			c.lastIteration = iter
+		}
+	}
+}
+
 func (c *Client) makeReq(req *RequestWrapper, method string) (*Response, error) {
+	// Lazily install the dial function now that vu.State() is available.
+	c.setupDial()
+
 	if r := req.reqPool.Get(); r != nil {
 		req.req = r.(*http.Request)
 		if err := c.setupCachedReq(req, method); err != nil {
@@ -244,6 +360,8 @@ func (c *Client) makeReq(req *RequestWrapper, method string) (*Response, error) 
 		tags := c.vu.State().Tags.GetCurrentValues()
 		c.metrics = metrics.NewMetricDispatcher(&tags, c.vu.State())
 	})
+
+	c.applyConnectionReuseOptions()
 
 	var resp *Response
 	var err error
@@ -267,7 +385,6 @@ func (c *Client) do(ctx context.Context, req *RequestWrapper) (response *Respons
 	c.metrics.ProcessLastSavedRequest(c.vu.Context(), nil)
 
 	t1 := time.Now()
-	// send request on wire
 	err = c.fhc.Do(req.req, resp)
 	trial := &tracer.Trail{Duration: time.Since(t1)}
 
@@ -308,3 +425,4 @@ func (c *Client) do(ctx context.Context, req *RequestWrapper) (response *Respons
 
 	return response, nil
 }
+
